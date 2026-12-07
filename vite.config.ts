@@ -58,8 +58,24 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        navigateFallbackDenylist: [/^\/api\//],
+        navigateFallbackDenylist: [/^\/api\//, /^\/auth\//, /^\/s\//],
         runtimeCaching: [
+          // Never cache Supabase REST, Auth, Storage, Realtime, or Edge Function requests
+          {
+            urlPattern: /^https:\/\/[^/]*supabase[^/]*\/.*/i,
+            handler: 'NetworkOnly'
+          },
+          // Never cache any request carrying auth/user credentials
+          {
+            urlPattern: ({ request }) =>
+              request.headers.has('authorization') || request.headers.has('apikey'),
+            handler: 'NetworkOnly'
+          },
+          // Never cache backend API routes (search, mood AI, song/playlist endpoints) or share links
+          {
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/') || url.pathname.startsWith('/s/'),
+            handler: 'NetworkOnly'
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: 'CacheFirst',
@@ -105,6 +121,7 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 3000,
     allowedHosts: true,
-    hmr: false
+    hmr: false,
+    ws: false
   }
 });

@@ -2,9 +2,12 @@ import React, { useState } from 'react';
 import { Song } from '../../types/music';
 import { usePlayer } from '../../context/PlayerContext';
 import { useQueue } from '../../context/QueueContext';
+import { usePlaylists } from '../../context/PlaylistContext';
 import { formatTime, cn } from '../../lib/utils';
-import { Play, Pause, Heart, ListPlus, Share2, MoreVertical, Disc } from 'lucide-react';
+import { Play, Pause, Heart, ListPlus, Share2, MoreVertical, Disc, Loader2, FolderPlus } from 'lucide-react';
 import { MiniVisualizer } from './MiniVisualizer';
+
+import { ArtistLinks } from './ArtistLinks';
 
 interface SongRowProps {
   song: Song;
@@ -13,8 +16,9 @@ interface SongRowProps {
 }
 
 export const SongRow: React.FC<SongRowProps> = ({ song, index, onShare }) => {
-  const { currentSong, isPlaying, playSong, togglePlay } = usePlayer();
+  const { currentSong, isPlaying, isLoading, playSong, togglePlay } = usePlayer();
   const { addToQueue, playNext, toggleLike, isLiked } = useQueue();
+  const { setAddToPlaylistTarget } = usePlaylists();
   const [showMenu, setShowMenu] = useState(false);
 
   const isCurrent = currentSong?.id === song.id;
@@ -44,7 +48,15 @@ export const SongRow: React.FC<SongRowProps> = ({ song, index, onShare }) => {
       <div className="flex items-center gap-3 min-w-0">
         {typeof index === 'number' && (
           <div className="w-5 text-center text-xs font-mono text-[var(--text-muted)] group-hover:hidden">
-            {isCurrent ? <MiniVisualizer isPlaying={isPlaying} /> : (index + 1)}
+            {isCurrent ? (
+              isLoading ? (
+                <Loader2 className="w-3.5 h-3.5 text-[var(--accent)] animate-spin mx-auto" />
+              ) : (
+                <MiniVisualizer isPlaying={isPlaying} />
+              )
+            ) : (
+              index + 1
+            )}
           </div>
         )}
 
@@ -64,7 +76,9 @@ export const SongRow: React.FC<SongRowProps> = ({ song, index, onShare }) => {
               isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
             )}
           >
-            {isSongPlaying ? (
+            {isCurrent && isLoading ? (
+              <Loader2 className="w-5 h-5 text-[var(--accent)] animate-spin" />
+            ) : isSongPlaying ? (
               <Pause className="w-5 h-5 text-[var(--accent)] fill-[var(--accent)]" />
             ) : (
               <Play className="w-5 h-5 text-white fill-white ml-0.5" />
@@ -83,7 +97,7 @@ export const SongRow: React.FC<SongRowProps> = ({ song, index, onShare }) => {
             {song.title}
           </p>
           <p className="text-xs text-[var(--text-secondary)] truncate flex items-center gap-1.5 mt-0.5">
-            <span>{song.artist}</span>
+            <ArtistLinks artist={song.artist} className="truncate" />
             {song.album && (
               <>
                 <span className="text-[var(--text-muted)]">•</span>
@@ -149,6 +163,16 @@ export const SongRow: React.FC<SongRowProps> = ({ song, index, onShare }) => {
                 >
                   <Disc className="w-4 h-4 text-[var(--accent)]" />
                   <span>Play Next</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setAddToPlaylistTarget(song);
+                    setShowMenu(false);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-[var(--text-primary)] hover:bg-[var(--surface)] transition-colors"
+                >
+                  <FolderPlus className="w-4 h-4 text-[var(--accent)]" />
+                  <span>Add to Playlist</span>
                 </button>
                 {onShare && (
                   <button

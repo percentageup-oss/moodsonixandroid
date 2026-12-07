@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { usePlayer } from '../../context/PlayerContext';
 import { useQueue } from '../../context/QueueContext';
+import { usePlaylists } from '../../context/PlaylistContext';
 import { formatTime, cn } from '../../lib/utils';
 import {
   Play,
@@ -19,15 +20,23 @@ import {
   Maximize2,
   AlertCircle,
   Tv,
-  X
+  X,
+  Loader2,
+  RotateCcw,
+  FolderPlus
 } from 'lucide-react';
 import { QualityMenu } from '../music/QualityMenu';
 import { MiniVisualizer } from '../music/MiniVisualizer';
+import { ArtistLinks } from '../music/ArtistLinks';
 
 export const PlayerBar: React.FC = () => {
   const {
     currentSong,
     isPlaying,
+    isLoading,
+    connectionError,
+    retryCurrentSong,
+    clearConnectionError,
     currentTime,
     duration,
     volume,
@@ -44,6 +53,9 @@ export const PlayerBar: React.FC = () => {
     previousTrack,
     isNowPlayingOpen,
     setIsNowPlayingOpen,
+    setIsNowPlayingDraggingOpen,
+    nowPlayingDragUpPxRef,
+    nowPlayingSheetControlsRef,
     isVideoOpen,
     toggleVideo,
     playerError,
@@ -51,7 +63,178 @@ export const PlayerBar: React.FC = () => {
   } = usePlayer();
 
   const { toggleLike, isLiked } = useQueue();
+  const { setAddToPlaylistTarget } = usePlaylists();
   const [showQualityMenu, setShowQualityMenu] = useState(false);
+
+  const footerRef = useRef<HTMLElement | null>(null);
+  const suppressClickRef = useRef(false);
+  const dragRef = useRef<{
+    pointerId: number | null;
+    eligible: boolean;
+    active: boolean;
+    captured: boolean;
+    startX: number;
+    startY: number;
+    startTime: number;
+    currentDragUpPx: number;
+    samples: Array<{ y: number; t: number }>;
+  }>({
+    pointerId: null,
+    eligible: false,
+    active: false,
+    captured: false,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    currentDragUpPx: 0,
+    samples: []
+  });
+
+  const DRAG_SLOP_PX = 6;
+  const OPEN_DISTANCE_PX = 80;
+  const OPEN_VELOCITY_PX_MS = 0.5;
+
+  const handleBarPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (!e.isPrimary) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (isNowPlayingOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      // Never start swipe if touch/pointer begins on interactive controls or sliders
+      if (target.closest('button, a, input, select, textarea, [role="slider"], [data-no-drag]')) {
+        dragRef.current.eligible = false;
+        return;
+      }
+
+      const now = performance.now();
+      dragRef.current = {
+        pointerId: e.pointerId,
+        eligible: true,
+        active: false,
+        captured: false,
+        startX: e.clientX,
+        startY: e.clientY,
+        startTime: now,
+        currentDragUpPx: 0,
+        samples: [{ y: e.clientY, t: now }]
+      };
+    },
+    [isNowPlayingOpen]
+  );
+
+  const handleBarPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      const g = dragRef.current;
+      if (!g.eligible || g.pointerId !== e.pointerId) return;
+
+      const dx = e.clientX - g.startX;
+      const dy = e.clientY - g.startY; // Negative when dragging UP
+
+      if (!g.active) {
+        // Cancel if user drags down
+        if (dy > DRAG_SLOP_PX) {
+          g.eligible = false;
+          return;
+        }
+
+        // Wait for minimal drag slop so taps still open normally
+        if (Math.abs(dy) < DRAG_SLOP_PX && Math.abs(dx) < DRAG_SLOP_PX) {
+          return;
+        }
+
+        // Reject horizontal gestures
+        if (Math.abs(dx) > Math.abs(dy)) {
+          g.eligible = false;
+          return;
+        }
+
+        if (dy <= -DRAG_SLOP_PX) {
+          g.active = true;
+          const initialUpPx = Math.max(0, -dy);
+          g.currentDragUpPx = initialUpPx;
+          nowPlayingDragUpPxRef.current = initialUpPx;
+          setIsNowPlayingDraggingOpen(true);
+
+          try {
+            footerRef.current?.setPointerCapture(e.pointerId);
+            g.captured = true;
+          } catch {}
+        } else {
+          return;
+        }
+      }
+
+      const viewportH = Math.max(window.innerHeight || 800, 1);
+      const dragUpPx = Math.max(0, Math.min(viewportH, g.startY - e.clientY));
+      g.currentDragUpPx = dragUpPx;
+      nowPlayingDragUpPxRef.current = dragUpPx;
+
+      const now = performance.now();
+      g.samples.push({ y: e.clientY, t: now });
+      if (g.samples.length > 6) {
+        g.samples.shift();
+      }
+
+      nowPlayingSheetControlsRef.current?.updateDrag(dragUpPx);
+    },
+    [nowPlayingDragUpPxRef, nowPlayingSheetControlsRef, setIsNowPlayingDraggingOpen]
+  );
+
+  const finishBarDrag = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      const g = dragRef.current;
+      if (g.pointerId !== e.pointerId) return;
+
+      if (g.captured) {
+        try {
+          footerRef.current?.releasePointerCapture(e.pointerId);
+        } catch {}
+      }
+
+      const wasActive = g.active;
+      const finalDragUpPx = g.currentDragUpPx;
+      const samples = g.samples;
+      const startY = g.startY;
+      const startTime = g.startTime;
+
+      g.pointerId = null;
+      g.eligible = false;
+      g.active = false;
+      g.captured = false;
+      g.currentDragUpPx = 0;
+
+      if (!wasActive) return;
+
+      suppressClickRef.current = true;
+      setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 180);
+
+      const now = performance.now();
+      const recent = samples.filter((s) => now - s.t <= 100);
+      const refSample = recent[0] ?? samples[0] ?? { y: startY, t: startTime };
+      const latestSample = samples[samples.length - 1] ?? refSample;
+      const dt = Math.max(1, latestSample.t - refSample.t);
+      const velocityUp = (refSample.y - latestSample.y) / dt; // positive px/ms upward
+
+      const shouldOpen =
+        e.type !== 'pointercancel' &&
+        (finalDragUpPx > OPEN_DISTANCE_PX || (finalDragUpPx > 12 && velocityUp > OPEN_VELOCITY_PX_MS));
+
+      if (nowPlayingSheetControlsRef.current) {
+        nowPlayingSheetControlsRef.current.finishDrag(shouldOpen, finalDragUpPx);
+      } else {
+        setIsNowPlayingDraggingOpen(false);
+        if (shouldOpen) {
+          setIsNowPlayingOpen(true);
+        }
+      }
+    },
+    [nowPlayingSheetControlsRef, setIsNowPlayingDraggingOpen, setIsNowPlayingOpen]
+  );
 
   if (!currentSong) return null;
 
@@ -60,6 +243,24 @@ export const PlayerBar: React.FC = () => {
 
   return (
     <>
+      {/* Connection Error Banner with Retry button */}
+      {connectionError && (
+        <div className="fixed bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2.5 px-4 py-2 rounded-xl bg-[var(--surface-elevated)] border border-[var(--accent)] text-xs shadow-2xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-2 duration-200">
+          <AlertCircle className="w-4 h-4 shrink-0 text-[var(--accent)]" />
+          <span className="font-medium text-[var(--text-primary)]">{connectionError}</span>
+          <button
+            onClick={retryCurrentSong}
+            className="px-2.5 py-1 rounded-lg bg-[var(--accent)] text-black font-semibold hover:bg-[var(--accent-hover)] transition-colors active:scale-95 flex items-center gap-1.5 cursor-pointer ml-1"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+          <button onClick={clearConnectionError} className="p-1 ml-1 text-[var(--text-muted)] hover:text-white transition-colors">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Player Error Banner if video blocked */}
       {playerError && (
         <div className="fixed bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-4 py-2 rounded-xl bg-red-500/90 text-white text-xs shadow-xl backdrop-blur-md">
@@ -72,10 +273,28 @@ export const PlayerBar: React.FC = () => {
       )}
 
       {/* Main Player Bar */}
-      <footer className="fixed bottom-[53px] md:bottom-0 left-0 right-0 z-30 bg-[var(--surface-elevated)]/95 backdrop-blur-xl border-t border-[var(--border-color)] px-4 py-2.5 md:py-3 select-none">
+      <footer
+        ref={footerRef}
+        onPointerDown={handleBarPointerDown}
+        onPointerMove={handleBarPointerMove}
+        onPointerUp={finishBarDrag}
+        onPointerCancel={finishBarDrag}
+        onClickCapture={(e) => {
+          if (suppressClickRef.current) {
+            e.stopPropagation();
+            e.preventDefault();
+          }
+        }}
+        style={{ touchAction: 'none' }}
+        className="fixed bottom-[53px] md:bottom-0 left-0 right-0 z-30 bg-[var(--surface-elevated)]/95 backdrop-blur-xl border-t border-[var(--border-color)] px-4 py-2.5 md:py-3 select-none"
+      >
         {/* MOBILE MINI-PLAYER (compact row) */}
         <div
-          onClick={() => setIsNowPlayingOpen(true)}
+          onClick={() => {
+            if (!suppressClickRef.current) {
+              setIsNowPlayingOpen(true);
+            }
+          }}
           className="md:hidden flex items-center justify-between gap-3 cursor-pointer"
         >
           {/* Track info & Artwork */}
@@ -95,7 +314,7 @@ export const PlayerBar: React.FC = () => {
                 {currentSong.title}
               </p>
               <p className="text-[11px] text-[var(--text-secondary)] truncate">
-                {currentSong.artist}
+                <ArtistLinks artist={currentSong.artist} className="truncate block" />
               </p>
             </div>
           </div>
@@ -117,6 +336,15 @@ export const PlayerBar: React.FC = () => {
             </button>
 
             <button
+              onClick={() => setAddToPlaylistTarget(currentSong)}
+              className="p-2 rounded-full text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+              title="Add to playlist"
+              aria-label="Add to playlist"
+            >
+              <FolderPlus className="w-4 h-4" />
+            </button>
+
+            <button
               onClick={() => toggleLike(currentSong)}
               className={cn(
                 'p-2 rounded-full transition-colors',
@@ -129,8 +357,12 @@ export const PlayerBar: React.FC = () => {
             <button
               onClick={togglePlay}
               className="w-9 h-9 rounded-full bg-[var(--accent)] text-black flex items-center justify-center shadow-md active:scale-95"
+              title={isLoading ? 'Loading...' : isPlaying ? 'Pause' : 'Play'}
+              aria-label={isLoading ? 'Loading song' : isPlaying ? 'Pause song' : 'Play song'}
             >
-              {isPlaying ? (
+              {isLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin text-black" />
+              ) : isPlaying ? (
                 <Pause className="w-4 h-4 fill-current" />
               ) : (
                 <Play className="w-4 h-4 fill-current ml-0.5" />
@@ -140,7 +372,7 @@ export const PlayerBar: React.FC = () => {
 
           {/* Mobile progress line along top */}
           <div
-            className="absolute top-0 left-0 right-0 h-[2px] bg-[var(--surface-secondary)]"
+            className="absolute top-0 left-0 right-0 h-[2px] bg-[var(--surface-secondary)] pointer-events-none"
           >
             <div
               className="h-full bg-[var(--accent)] transition-all duration-200"
@@ -175,18 +407,27 @@ export const PlayerBar: React.FC = () => {
                 {currentSong.title}
               </p>
               <p className="text-[11px] text-[var(--text-secondary)] truncate mt-0.5">
-                {currentSong.artist}
+                <ArtistLinks artist={currentSong.artist} className="truncate block" />
               </p>
             </div>
 
             <button
               onClick={() => toggleLike(currentSong)}
               className={cn(
-                'p-2 rounded-lg transition-colors hover:bg-[var(--surface)]',
+                'p-2 rounded-lg transition-colors hover:bg-[var(--surface)] cursor-pointer',
                 liked ? 'text-red-500' : 'text-[var(--text-muted)] hover:text-white'
               )}
             >
               <Heart className={cn('w-4 h-4', liked && 'fill-current')} />
+            </button>
+
+            <button
+              onClick={() => setAddToPlaylistTarget(currentSong)}
+              className="p-2 rounded-lg text-[var(--text-muted)] hover:text-[var(--accent)] hover:bg-[var(--surface)] transition-colors cursor-pointer"
+              title="Add to playlist"
+              aria-label="Add to playlist"
+            >
+              <FolderPlus className="w-4 h-4" />
             </button>
           </div>
 
@@ -216,9 +457,12 @@ export const PlayerBar: React.FC = () => {
               <button
                 onClick={togglePlay}
                 className="w-8 h-8 rounded-full bg-[var(--accent)] text-black flex items-center justify-center shadow-md hover:scale-105 active:scale-95 transition-all glow-accent-sm"
-                title={isPlaying ? 'Pause' : 'Play'}
+                title={isLoading ? 'Loading...' : isPlaying ? 'Pause' : 'Play'}
+                aria-label={isLoading ? 'Loading song' : isPlaying ? 'Pause song' : 'Play song'}
               >
-                {isPlaying ? (
+                {isLoading ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-black" />
+                ) : isPlaying ? (
                   <Pause className="w-4 h-4 fill-current" />
                 ) : (
                   <Play className="w-4 h-4 fill-current ml-0.5" />
@@ -308,10 +552,11 @@ export const PlayerBar: React.FC = () => {
               {showQualityMenu && (
                 <>
                   <div
+                    data-no-drag="true"
                     className="fixed inset-0 z-40"
                     onClick={() => setShowQualityMenu(false)}
                   />
-                  <div className="absolute bottom-full right-0 mb-3 z-50">
+                  <div data-no-drag="true" className="absolute bottom-full right-0 mb-3 z-50">
                     <QualityMenu onClose={() => setShowQualityMenu(false)} />
                   </div>
                 </>

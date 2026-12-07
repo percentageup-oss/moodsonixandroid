@@ -1,16 +1,17 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
 import { UserProfile } from '../types/music';
+import { useAuth } from './AuthContext';
+import { GUEST_SCOPE, readUserString, writeUserString } from '../lib/userStorage';
 
 interface UserContextType {
   user: UserProfile;
-  login: (email: string, name?: string) => void;
-  signup: (email: string, name: string) => void;
   logout: () => void;
   incrementSearchCount: () => boolean; // returns false if limit hit
   isLimitReached: boolean;
   showAuthModal: boolean;
   setShowAuthModal: (show: boolean) => void;
   maxGuestSearches: number;
+  updateDisplayName: (name: string) => Promise<{ error?: string }>;
 }
 
 const GUEST_SEARCH_LIMIT = 25;
@@ -18,75 +19,98 @@ const GUEST_SEARCH_LIMIT = 25;
 const UserContext = createContext<UserContextType | undefined>(undefined);
 
 export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<UserProfile>(() => {
-    const saved = localStorage.getItem('moodsonix_user');
-    if (saved) {
-      try { return JSON.parse(saved); } catch {}
-    }
-    return {
-      id: 'guest_' + Math.random().toString(36).substring(2, 9),
-      displayName: 'Guest Explorer',
-      email: '',
-      isGuest: true,
-      searchesCount: 0
-    };
+  const { authUser, profile, isGuest, signOut, showAuthModal, setShowAuthModal, updateUsername } = useAuth();
+
+  const [guestId] = useState<string>(() => {
+    const existing = readUserString(GUEST_SCOPE, 'id');
+    if (existing) return existing;
+    const next = 'guest_' + Math.random().toString(36).substring(2, 9);
+    writeUserString(GUEST_SCOPE, 'id', next);
+    return next;
   });
 
-  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [guestName, setGuestName] = useState<string>(() => {
+    const saved = readUserString(GUEST_SCOPE, 'name');
+    return saved && saved.trim() ? saved.trim() : 'Guest Explorer';
+  });
+
+  const [guestSearches, setGuestSearches] = useState<number>(() => {
+    const raw = readUserString(GUEST_SCOPE, 'searches');
+    const parsed = raw ? parseInt(raw, 10) : 0;
+    return Number.isFinite(parsed) ? parsed : 0;
+  });
 
   useEffect(() => {
-    localStorage.setItem('moodsonix_user', JSON.stringify(user));
-  }, [user]);
+    writeUserString(GUEST_SCOPE, 'searches', String(guestSearches));
+  }, [guestSearches]);
 
-  const isLimitReached = user.isGuest && user.searchesCount >= GUEST_SEARCH_LIMIT;
+  const user: UserProfile = useMemo(() => {
+    if (authUser && !isGuest) {
+      const displayName =
+        profile?.username ||
+        authUser.user_metadata?.username ||
+        authUser.user_metadata?.display_name ||
+        authUser.user_metadata?.full_name ||
+        authUser.user_metadata?.name ||
+        (authUser.email ? authUser.email.split('@')[0] : 'Listener');
+
+      return {
+        id: authUser.id,
+        displayName,
+        email: authUser.email || '',
+        avatarUrl: profile?.avatar_url || authUser.user_metadata?.avatar_url,
+        isGuest: false,
+        searchesCount: 0
+      };
+    }
+
+    return {
+      id: guestId,
+      displayName: guestName || 'Guest Explorer',
+      email: '',
+      isGuest: true,
+      searchesCount: guestSearches
+    };
+  }, [authUser, profile, isGuest, guestId, guestName, guestSearches]);
+
+  const isLimitReached = user.isGuest && guestSearches >= GUEST_SEARCH_LIMIT;
 
   const incrementSearchCount = (): boolean => {
-    if (user.isGuest && user.searchesCount >= GUEST_SEARCH_LIMIT) {
+    if (!user.isGuest) return true;
+    if (guestSearches >= GUEST_SEARCH_LIMIT) {
       setShowAuthModal(true);
       return false;
     }
-    setUser(prev => ({ ...prev, searchesCount: prev.searchesCount + 1 }));
+    setGuestSearches((prev) => prev + 1);
     return true;
   };
 
-  const login = (email: string, name?: string) => {
-    const displayName = name || email.split('@')[0] || 'Listener';
-    setUser({
-      id: 'usr_' + Math.random().toString(36).substring(2, 9),
-      displayName,
-      email,
-      isGuest: false,
-      searchesCount: 0
-    });
-    setShowAuthModal(false);
-  };
-
-  const signup = (email: string, name: string) => {
-    login(email, name);
+  const updateDisplayName = async (name: string): Promise<{ error?: string }> => {
+    const clean = name.trim();
+    if (!clean) return { error: 'Name cannot be empty' };
+    if (authUser && !isGuest) {
+      return updateUsername(clean);
+    }
+    writeUserString(GUEST_SCOPE, 'name', clean);
+    setGuestName(clean);
+    return {};
   };
 
   const logout = () => {
-    setUser({
-      id: 'guest_' + Math.random().toString(36).substring(2, 9),
-      displayName: 'Guest Explorer',
-      email: '',
-      isGuest: true,
-      searchesCount: 0
-    });
+    signOut();
   };
 
   return (
     <UserContext.Provider
       value={{
         user,
-        login,
-        signup,
         logout,
         incrementSearchCount,
         isLimitReached,
         showAuthModal,
         setShowAuthModal,
-        maxGuestSearches: GUEST_SEARCH_LIMIT
+        maxGuestSearches: GUEST_SEARCH_LIMIT,
+        updateDisplayName
       }}
     >
       {children}

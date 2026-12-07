@@ -3,10 +3,63 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    
+    <!-- Neutralize Vite HMR WebSocket in iFrame sandbox environments where HMR is disabled -->
+    <script>
+      (function() {
+        const OriginalWebSocket = window.WebSocket;
+        if (OriginalWebSocket) {
+          window.WebSocket = function(url, protocols) {
+            if (protocols === 'vite-hmr' || (typeof url === 'string' && (url.includes('vite') || url.includes('/@vite/')))) {
+              const dummy = new EventTarget();
+              dummy.binaryType = 'blob';
+              dummy.readyState = 1;
+              dummy.url = String(url);
+              dummy.protocol = 'vite-hmr';
+              dummy.extensions = '';
+              dummy.bufferedAmount = 0;
+              dummy.send = function() {};
+              dummy.close = function() {
+                dummy.readyState = 3;
+                dummy.dispatchEvent(new CloseEvent('close', { wasClean: true, code: 1000 }));
+              };
+              setTimeout(() => {
+                dummy.dispatchEvent(new Event('open'));
+              }, 10);
+              return dummy;
+            }
+            return new OriginalWebSocket(url, protocols);
+          };
+          window.WebSocket.prototype = OriginalWebSocket.prototype;
+          window.WebSocket.CONNECTING = 0;
+          window.WebSocket.OPEN = 1;
+          window.WebSocket.CLOSING = 2;
+          window.WebSocket.CLOSED = 3;
+        }
+
+        window.addEventListener('error', function(event) {
+          const msg = event?.message || event?.error?.message || '';
+          if (typeof msg === 'string' && (msg.includes('WebSocket') || msg.includes('vite') || msg.includes('@vite/client'))) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(event) {
+          const msg = String(event?.reason?.message || event?.reason || '');
+          if (msg.includes('WebSocket') || msg.includes('vite') || msg.includes('@vite/client')) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        }, true);
+      })();
+    </script>
+
     <title>Moodsonix</title>
-    <meta name="description" content="AI-Powered YouTube Music Player PWA with mood-based music discovery, synchronized LRCLIB lyrics, ambient sound mixer, Pomodoro focus timer, and custom themes." />
+    <meta name="description" content="AI-Powered YouTube Music Player PWA with artist profiles, mood-based music discovery, synchronized LRCLIB lyrics, ambient sound mixer, Pomodoro focus timer, and custom themes." />
     <meta property="og:title" content="Moodsonix" />
-    <meta property="og:description" content="AI-Powered YouTube Music Player PWA with mood-based music discovery, synchronized LRCLIB lyrics, ambient sound mixer, Pomodoro focus timer, and custom themes." />
+    <meta property="og:description" content="AI-Powered YouTube Music Player PWA with artist profiles, mood-based music discovery, synchronized LRCLIB lyrics, ambient sound mixer, Pomodoro focus timer, and custom themes." />
     <meta property="og:type" content="website" />
     
     <meta name="theme-color" content="#0A0A0F" />
@@ -23,89 +76,6 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     
-    <!-- Suppress Vite HMR WebSocket connection in iframe sandbox where HMR is disabled -->
-    <script>
-      (function() {
-        var OriginalWebSocket = window.WebSocket;
-        if (typeof OriginalWebSocket !== 'undefined') {
-          try {
-            window.WebSocket = new Proxy(OriginalWebSocket, {
-              construct: function(target, args) {
-                var url = args[0];
-                var protocols = args[1];
-                var isViteHmr = (Array.isArray(protocols) ? protocols.indexOf('vite-hmr') !== -1 : protocols === 'vite-hmr') ||
-                                (typeof url === 'string' && (url.indexOf('vite-hmr') !== -1 || url.indexOf('token=') !== -1));
-                if (isViteHmr) {
-                  var listeners = {};
-                  var fakeWs = {
-                    url: url,
-                    protocols: protocols,
-                    readyState: 1, // OPEN
-                    OPEN: 1,
-                    CONNECTING: 0,
-                    CLOSING: 2,
-                    CLOSED: 3,
-                    addEventListener: function(type, fn) {
-                      listeners[type] = listeners[type] || [];
-                      listeners[type].push(fn);
-                    },
-                    removeEventListener: function(type, fn) {
-                      if (listeners[type]) {
-                        listeners[type] = listeners[type].filter(function(f) { return f !== fn; });
-                      }
-                    },
-                    dispatchEvent: function(evt) {
-                      var list = listeners[evt && evt.type] || [];
-                      list.forEach(function(fn) { try { fn(evt); } catch(e) {} });
-                      return true;
-                    },
-                    send: function() {},
-                    close: function() {
-                      this.readyState = 3;
-                      var list = listeners['close'] || [];
-                      list.forEach(function(fn) { try { fn({ type: 'close' }); } catch(e) {} });
-                    }
-                  };
-                  setTimeout(function() {
-                    var list = listeners['open'] || [];
-                    list.forEach(function(fn) { try { fn({ type: 'open' }); } catch(e) {} });
-                  }, 0);
-                  return fakeWs;
-                }
-                return Reflect.construct(target, args);
-              }
-            });
-          } catch (_) {}
-        }
-
-        var origConsoleError = console.error;
-        console.error = function() {
-          var args = Array.prototype.slice.call(arguments);
-          var msg = args.map(function(a) { return typeof a === 'string' ? a : (a && a.message) || ''; }).join(' ');
-          if (msg.indexOf('WebSocket closed without opened') !== -1 || msg.indexOf('failed to connect to websocket') !== -1 || msg.indexOf('vite-hmr') !== -1) {
-            return;
-          }
-          return origConsoleError.apply(console, arguments);
-        };
-
-        window.addEventListener('unhandledrejection', function(event) {
-          var msg = String((event && event.reason && (event.reason.message || event.reason)) || '');
-          if (msg.indexOf('WebSocket closed without opened') !== -1 || msg.indexOf('vite-hmr') !== -1) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-          }
-        }, true);
-
-        window.addEventListener('error', function(event) {
-          var msg = String((event && (event.message || event.error)) || '');
-          if (msg.indexOf('WebSocket closed without opened') !== -1 || msg.indexOf('vite-hmr') !== -1) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-          }
-        }, true);
-      })();
-    </script>
-
     <!-- YouTube IFrame API -->
     <script src="https://www.youtube.com/iframe_api"></script>
   </head>

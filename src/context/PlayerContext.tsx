@@ -1,13 +1,11 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { Song, PlaybackState, RepeatMode } from '../types/music';
+import { useAuth } from './AuthContext';
 import { useQueue } from './QueueContext';
 import { ambientAudio } from '../services/ambientAudio';
-import {
-  setNativeMetadata,
-  setNativePlaybackState,
-  setNativePositionState,
-  setNativeActionHandler
-} from '../lib/nativeMediaSession';
+import { searchMusic } from '../services/musicApi';
+import { QUALITY_STORAGE_KEY, loadSavedQuality, resolveQuality } from '../lib/streamQuality';
+import { readUserJson, writeUserJson } from '../lib/userStorage';
 
 declare global {
   interface Window {
@@ -27,11 +25,29 @@ interface PlayerContextType {
   repeatMode: RepeatMode;
   isShuffled: boolean;
   quality: string;
+  /** The quality actually requested right now (after Auto / video-hidden / mobile-data rules). */
+  effectiveQuality: string;
   isNowPlayingOpen: boolean;
   setIsNowPlayingOpen: (open: boolean) => void;
+  isNowPlayingDraggingOpen: boolean;
+  setIsNowPlayingDraggingOpen: (dragging: boolean) => void;
+  nowPlayingDragUpPxRef: React.MutableRefObject<number>;
+  nowPlayingOpenFromDragRef: React.MutableRefObject<boolean>;
+  nowPlayingSheetControlsRef: React.MutableRefObject<{
+    updateDrag: (dragUpPx: number) => void;
+    finishDrag: (shouldOpen: boolean, dragUpPx: number) => void;
+  } | null>;
   isVideoOpen: boolean;
   setIsVideoOpen: (open: boolean) => void;
   toggleVideo: () => void;
+  videoSlotElement: HTMLElement | null;
+  setVideoSlotElement: (el: HTMLElement | null) => void;
+  isVideoMotionActive: boolean;
+  setIsVideoMotionActive: (active: boolean) => void;
+  isLoading: boolean;
+  connectionError: string | null;
+  retryCurrentSong: () => void;
+  clearConnectionError: () => void;
   cueSong: (song: Song) => void;
   playSong: (song: Song) => void;
   togglePlay: () => void;
@@ -76,15 +92,14 @@ function isDirectAudioSong(song: Song | null): boolean {
 }
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { userScope } = useAuth();
   const { queue, history, consumeNextTrack, removeFromQueue, addToHistory, getPreviousTrack } = useQueue();
+  const userScopeRef = useRef<string>(userScope);
+  userScopeRef.current = userScope;
 
-  const [currentSong, setCurrentSong] = useState<Song | null>(() => {
-    try {
-      const saved = localStorage.getItem('moodsonix_last_song');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return null;
-  });
+  const [currentSong, setCurrentSong] = useState<Song | null>(() =>
+    readUserJson<Song | null>(userScope, 'last_song', null)
+  );
 
   const [playbackState, setPlaybackState] = useState<PlaybackState>(() =>
     currentSong ? 'paused' : 'unstarted'
@@ -104,8 +119,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
   const [isShuffled, setIsShuffled] = useState<boolean>(false);
-  const [quality, setQualityState] = useState<string>('auto');
+  const [quality, setQualityState] = useState<string>(() => loadSavedQuality());
+  // Re-render when the connection type changes so "Auto" can switch between Wi-Fi and mobile-data behaviour
+  const [, setNetTick] = useState<number>(0);
   const [isNowPlayingOpen, setIsNowPlayingOpen] = useState<boolean>(false);
+  const [isNowPlayingDraggingOpen, setIsNowPlayingDraggingOpen] = useState<boolean>(false);
+  const nowPlayingDragUpPxRef = useRef<number>(0);
+  const nowPlayingOpenFromDragRef = useRef<boolean>(false);
+  const nowPlayingSheetControlsRef = useRef<{
+    updateDrag: (dragUpPx: number) => void;
+    finishDrag: (shouldOpen: boolean, dragUpPx: number) => void;
+  } | null>(null);
   const [isVideoOpen, setIsVideoOpen] = useState<boolean>(() => {
     try {
       return localStorage.getItem('moodsonix_video_toggle') === 'true';
@@ -113,7 +137,43 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return false;
     }
   });
+  const [videoSlotElement, setVideoSlotElement] = useState<HTMLElement | null>(null);
+  const [isVideoMotionActive, setIsVideoMotionActive] = useState<boolean>(false);
   const [playerError, setPlayerError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+
+  // Loading timer & network refs
+  const isLoadingRef = useRef<boolean>(false);
+  const connectionErrorRef = useRef<string | null>(null);
+  const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearLoadingTimer = useCallback(() => {
+    if (loadingTimerRef.current) {
+      clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+  }, []);
+
+  const startLoadingTimer = useCallback(() => {
+    clearLoadingTimer();
+    loadingTimerRef.current = setTimeout(() => {
+      if (playbackStateRef.current === 'playing') return;
+
+      // When offline, keep spinner active (banner shows "Waiting for connection...")
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsLoading(true);
+        isLoadingRef.current = true;
+        return;
+      }
+
+      setIsLoading(false);
+      isLoadingRef.current = false;
+      const errorMsg = 'No connection. Tap to retry';
+      setConnectionError(errorMsg);
+      connectionErrorRef.current = errorMsg;
+    }, 15000);
+  }, [clearLoadingTimer]);
 
   // Single persistent root <audio> element & single persistent YT.Player instance
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -144,8 +204,66 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const seekToRef = useRef<(seconds: number, fastSeek?: boolean) => void>(() => {});
   const handleYtStateChangeRef = useRef<(event: any) => void>(() => {});
   const handleYtErrorRef = useRef<(event: any) => void>(() => {});
+  const prevScopeRef = useRef<string>(userScope);
 
   const isPlaying = playbackState === 'playing';
+
+  // Reset active player state and restore per-user last_song immediately when userScope changes
+  useEffect(() => {
+    if (prevScopeRef.current === userScope) return;
+    prevScopeRef.current = userScope;
+
+    clearLoadingTimer();
+    setIsLoading(false);
+    isLoadingRef.current = false;
+    setConnectionError(null);
+    connectionErrorRef.current = null;
+    setPlayerError(null);
+    setIsSessionStopped(false);
+    pendingYtSongRef.current = null;
+
+    if (audioRef.current) {
+      try {
+        audioRef.current.pause();
+        if (audioRef.current.getAttribute('src')) {
+          audioRef.current.removeAttribute('src');
+          audioRef.current.load();
+        }
+      } catch {}
+    }
+
+    if (playerRef.current && isPlayerReady.current) {
+      try {
+        playerRef.current.pauseVideo();
+      } catch {}
+    }
+
+    const nextSong = readUserJson<Song | null>(userScope, 'last_song', null);
+    setCurrentSong(nextSong);
+    currentSongRef.current = nextSong;
+    setCurrentTime(0);
+    currentTimeRef.current = 0;
+    setDuration(nextSong?.duration || 0);
+    durationRef.current = nextSong?.duration || 0;
+    const nextPlaybackState: PlaybackState = nextSong ? 'paused' : 'unstarted';
+    setPlaybackState(nextPlaybackState);
+    playbackStateRef.current = nextPlaybackState;
+
+    if (nextSong) {
+      if (isDirectAudioSong(nextSong) && nextSong.audioUrl) {
+        if (audioRef.current) {
+          audioRef.current.src = nextSong.audioUrl;
+          audioRef.current.load();
+        }
+      } else if (playerRef.current && isPlayerReady.current) {
+        try {
+          playerRef.current.cueVideoById({ videoId: nextSong.id, startSeconds: 0 });
+        } catch {}
+      } else {
+        pendingYtSongRef.current = { song: nextSong, autoplay: false };
+      }
+    }
+  }, [userScope, clearLoadingTimer]);
 
   // Record first user gesture and resume any suspended AudioContext
   useEffect(() => {
@@ -186,6 +304,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Safely update MediaSession position state
   const syncPositionState = useCallback((pos?: number, dur?: number, rate?: number) => {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      typeof navigator.mediaSession.setPositionState !== 'function'
+    ) {
+      return;
+    }
+
     const totalDuration = typeof dur === 'number' ? dur : durationRef.current;
     const rawPosition = typeof pos === 'number' ? pos : currentTimeRef.current;
     const currentRate = typeof rate === 'number' && rate > 0 ? rate : (playbackRateRef.current > 0 ? playbackRateRef.current : 1);
@@ -198,28 +324,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       Number.isFinite(rawPosition)
     ) {
       const clampedPosition = Math.max(0, Math.min(rawPosition, totalDuration));
-
-      if (
-        typeof navigator !== 'undefined' &&
-        'mediaSession' in navigator &&
-        typeof navigator.mediaSession.setPositionState === 'function'
-      ) {
-        try {
-          navigator.mediaSession.setPositionState({
-            duration: totalDuration,
-            playbackRate: currentRate,
-            position: clampedPosition
-          });
-        } catch {
-          // Ignore transient invalid state errors
-        }
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: totalDuration,
+          playbackRate: currentRate,
+          position: clampedPosition
+        });
+      } catch {
+        // Ignore transient invalid state errors
       }
-
-      setNativePositionState({
-        duration: totalDuration,
-        position: clampedPosition,
-        playbackRate: currentRate
-      });
     }
   }, []);
 
@@ -274,15 +387,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
+  // YouTube ignores setPlaybackQuality() (removed from the IFrame API in Oct 2019), so quality is
+  // applied by sizing the player in VideoPlayerDock (see src/lib/streamQuality.ts).
   const setQuality = useCallback((q: string) => {
     setQualityState(q);
-    if (playerRef.current && isPlayerReady.current) {
-      try {
-        if (q !== 'auto') {
-          playerRef.current.setPlaybackQuality(q);
-        }
-      } catch {}
-    }
+    try {
+      localStorage.setItem(QUALITY_STORAGE_KEY, q);
+    } catch {}
   }, []);
 
   const cycleRepeatMode = useCallback(() => {
@@ -337,9 +448,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setPlaybackState('paused');
     playbackStateRef.current = 'paused';
 
-    try {
-      localStorage.setItem('moodsonix_last_song', JSON.stringify(song));
-    } catch {}
+    writeUserJson(userScopeRef.current, 'last_song', song);
 
     const audio = audioRef.current;
 
@@ -424,6 +533,49 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     hasUserInteractedRef.current = true;
     void ambientAudio.resumeContext();
 
+    // 1. Set isLoading = true immediately when user taps a song, before any fetch or player call
+    setIsLoading(true);
+    isLoadingRef.current = true;
+    setConnectionError(null);
+    connectionErrorRef.current = null;
+    startLoadingTimer();
+
+    // Check if song requires YouTube search resolution (e.g. from iTunes artist profile or queue)
+    if (song.id && song.id.startsWith('itunes_')) {
+      setCurrentSong(song);
+      currentSongRef.current = song;
+      setPlaybackState('buffering');
+      playbackStateRef.current = 'buffering';
+      
+      const query = `${song.artist} ${song.title}`.trim();
+      searchMusic(query)
+        .then(({ results }) => {
+          if (results && results.length > 0) {
+            const best = results[0];
+            const resolvedSong: Song = {
+              ...best,
+              title: song.title || best.title,
+              artist: song.artist || best.artist,
+              album: song.album || best.album,
+              thumbnail: song.thumbnail || best.thumbnail
+            };
+            playSong(resolvedSong);
+          } else if (song.audioUrl) {
+            playSong({ ...song, source: 'audio', isPlayable: true });
+          } else {
+            // Rule 2: Never turn isLoading off in a fetch finally block or when a request fails
+            setPlayerError('Could not find matching YouTube audio for this track');
+          }
+        })
+        .catch(() => {
+          if (song.audioUrl) {
+            playSong({ ...song, source: 'audio', isPlayable: true });
+          }
+          // Rule 2: Never turn isLoading off in a fetch finally block or when a request fails
+        });
+      return;
+    }
+
     setCurrentSong(song);
     currentSongRef.current = song;
     setIsSessionStopped(false);
@@ -433,11 +585,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setDuration(song.duration || 0);
     durationRef.current = song.duration || 0;
 
-    try {
-      localStorage.setItem('moodsonix_last_song', JSON.stringify(song));
-    } catch {}
+    writeUserJson(userScopeRef.current, 'last_song', song);
     addToHistory(song);
-    setNativePlaybackState('playing');
 
     const audio = audioRef.current;
 
@@ -513,10 +662,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     hasUserInteractedRef.current = true;
     setIsSessionStopped(false);
     void ambientAudio.resumeContext();
-    setNativePlaybackState('playing');
 
     const song = currentSongRef.current;
     if (!song) return;
+
+    setIsLoading(true);
+    isLoadingRef.current = true;
+    setConnectionError(null);
+    connectionErrorRef.current = null;
+    startLoadingTimer();
 
     if (isDirectAudioSong(song) && song.audioUrl) {
       const audio = audioRef.current;
@@ -571,7 +725,26 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } else {
       playSong(song);
     }
-  }, [playSong]);
+  }, [playSong, startLoadingTimer]);
+
+  // Retry currently active / pending track on user tap or reconnect
+  const retryCurrentSong = useCallback(() => {
+    const song = currentSongRef.current;
+    if (song) {
+      setConnectionError(null);
+      connectionErrorRef.current = null;
+      setPlayerError(null);
+      setIsLoading(true);
+      isLoadingRef.current = true;
+      startLoadingTimer();
+      playSong(song);
+    }
+  }, [playSong, startLoadingTimer]);
+
+  const clearConnectionError = useCallback(() => {
+    setConnectionError(null);
+    connectionErrorRef.current = null;
+  }, []);
 
   // Next track (supports background track advancement without visibility blocking)
   const nextTrack = useCallback(() => {
@@ -622,7 +795,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     hasUserInteractedRef.current = true;
     void ambientAudio.resumeContext();
 
-    if (playbackStateRef.current === 'playing') {
+    if (connectionErrorRef.current && currentSongRef.current) {
+      retryCurrentSong();
+    } else if (playbackStateRef.current === 'playing') {
       pause();
     } else if (currentSongRef.current) {
       resume();
@@ -630,7 +805,35 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const next = consumeNextTrack();
       if (next) playSong(next);
     }
-  }, [pause, resume, queue, consumeNextTrack, playSong]);
+  }, [pause, resume, queue, consumeNextTrack, playSong, retryCurrentSong]);
+
+  // Listen to window offline and online events (auto-retry pending song on reconnect)
+  useEffect(() => {
+    const handleOffline = () => {
+      // If a song is waiting, keep the spinner active
+      if (isLoadingRef.current) {
+        setIsLoading(true);
+      }
+    };
+
+    const handleOnline = () => {
+      // When connection returns, retry the current song automatically if waiting or errored
+      if (
+        currentSongRef.current &&
+        (isLoadingRef.current || connectionErrorRef.current || playbackStateRef.current === 'buffering')
+      ) {
+        retryCurrentSong();
+      }
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [retryCurrentSong]);
 
   // Handle YouTube embedded player state changes (strictly mirror real player state)
   const handleYtStateChange = useCallback((event: any) => {
@@ -664,6 +867,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     // -1: unstarted, 0: ended, 1: playing, 2: paused, 3: buffering, 5: cued
     if (stateCode === 1) {
+      clearLoadingTimer();
+      setIsLoading(false);
+      isLoadingRef.current = false;
+      setConnectionError(null);
+      connectionErrorRef.current = null;
       setIsSessionStopped(false);
       setPlaybackState('playing');
       playbackStateRef.current = 'playing';
@@ -672,7 +880,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setPlaybackState('paused');
       playbackStateRef.current = 'paused';
       syncPositionState(time, dur, rate);
-    } else if (stateCode === 3) {
+    } else if (stateCode === 3 || stateCode === -1) {
+      setIsLoading(true);
+      isLoadingRef.current = true;
+      startLoadingTimer();
       setPlaybackState('buffering');
       playbackStateRef.current = 'buffering';
     } else if (stateCode === 5) {
@@ -689,10 +900,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         nextTrack();
       }
     }
-  }, [nextTrack, resume, seekTo, syncPositionState]);
+  }, [nextTrack, resume, seekTo, syncPositionState, clearLoadingTimer, startLoadingTimer]);
 
   // Handle YouTube errors
   const handleYtError = useCallback((event: any) => {
+    clearLoadingTimer();
+    setIsLoading(false);
+    isLoadingRef.current = false;
+
     if (isDirectAudioSong(currentSongRef.current)) return;
 
     const code = event.data;
@@ -710,7 +925,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         nextTrackRef.current();
       }, 2500);
     }
-  }, []);
+  }, [clearLoadingTimer]);
 
   // Keep refs synchronized with latest callbacks and state
   useEffect(() => {
@@ -753,6 +968,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const handlePlaying = () => {
       if (!isDirectAudioSong(currentSongRef.current)) return;
+      clearLoadingTimer();
+      setIsLoading(false);
+      isLoadingRef.current = false;
+      setConnectionError(null);
+      connectionErrorRef.current = null;
       setIsSessionStopped(false);
       setPlaybackState('playing');
       playbackStateRef.current = 'playing';
@@ -760,6 +980,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const pos = audio.currentTime || 0;
       const rate = audio.playbackRate || 1;
       syncPositionState(pos, dur, rate);
+    };
+
+    const handleCanPlay = () => {
+      if (!isDirectAudioSong(currentSongRef.current)) return;
+      clearLoadingTimer();
+      setIsLoading(false);
+      isLoadingRef.current = false;
+      setConnectionError(null);
+      connectionErrorRef.current = null;
+    };
+
+    const handleLoadStart = () => {
+      if (!isDirectAudioSong(currentSongRef.current)) return;
+      setIsLoading(true);
+      isLoadingRef.current = true;
+      startLoadingTimer();
     };
 
     const handlePause = () => {
@@ -773,8 +1009,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const handleWaiting = () => {
       if (!isDirectAudioSong(currentSongRef.current)) return;
+      setIsLoading(true);
+      isLoadingRef.current = true;
+      startLoadingTimer();
       setPlaybackState('buffering');
       playbackStateRef.current = 'buffering';
+    };
+
+    const handleStalled = () => {
+      if (!isDirectAudioSong(currentSongRef.current)) return;
+      setIsLoading(true);
+      isLoadingRef.current = true;
+      startLoadingTimer();
     };
 
     const handleLoadedMetadata = () => {
@@ -837,6 +1083,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const handleError = () => {
       if (!isDirectAudioSong(currentSongRef.current)) return;
+      clearLoadingTimer();
+      setIsLoading(false);
+      isLoadingRef.current = false;
       if (!audio.getAttribute('src')) return;
       setPlayerError('Audio stream could not be loaded.');
       setPlaybackState('paused');
@@ -844,8 +1093,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     audio.addEventListener('playing', handlePlaying);
+    audio.addEventListener('canplay', handleCanPlay);
+    audio.addEventListener('loadstart', handleLoadStart);
     audio.addEventListener('pause', handlePause);
     audio.addEventListener('waiting', handleWaiting);
+    audio.addEventListener('stalled', handleStalled);
     audio.addEventListener('loadedmetadata', handleLoadedMetadata);
     audio.addEventListener('durationchange', handleLoadedMetadata);
     audio.addEventListener('ratechange', handleRateChange);
@@ -856,8 +1108,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     return () => {
       audio.removeEventListener('playing', handlePlaying);
+      audio.removeEventListener('canplay', handleCanPlay);
+      audio.removeEventListener('loadstart', handleLoadStart);
       audio.removeEventListener('pause', handlePause);
       audio.removeEventListener('waiting', handleWaiting);
+      audio.removeEventListener('stalled', handleStalled);
       audio.removeEventListener('loadedmetadata', handleLoadedMetadata);
       audio.removeEventListener('durationchange', handleLoadedMetadata);
       audio.removeEventListener('ratechange', handleRateChange);
@@ -866,7 +1121,43 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('error', handleError);
     };
-  }, [syncPositionState]);
+  }, [syncPositionState, clearLoadingTimer, startLoadingTimer]);
+
+  // Quality actually requested: smallest video when the preview is hidden (music only),
+  // the chosen quality when it is showing, and a mobile-data-aware default for "Auto".
+  const videoVisible = isVideoOpen && !!currentSong;
+  const effectiveQuality = resolveQuality(quality, videoVisible);
+
+  // Watch for Wi-Fi <-> mobile data switches (Network Information API; Chrome/Android only)
+  useEffect(() => {
+    const conn = (navigator as any).connection;
+    if (!conn || typeof conn.addEventListener !== 'function') return;
+    const onChange = () => setNetTick((t) => t + 1);
+    conn.addEventListener('change', onChange);
+    return () => conn.removeEventListener('change', onChange);
+  }, []);
+
+  // When the user picks a new quality while a video preview is playing, reload the current video at the
+  // same position so the new player size (and therefore stream resolution) takes effect immediately.
+  const lastQualityRef = useRef<string>(quality);
+  useEffect(() => {
+    if (lastQualityRef.current === quality) return;
+    lastQualityRef.current = quality;
+
+    const song = currentSongRef.current;
+    const player = playerRef.current;
+    if (!videoVisible || !song || isDirectAudioSong(song) || !player || !isPlayerReady.current) return;
+    if (playbackStateRef.current !== 'playing' && playbackStateRef.current !== 'buffering') return;
+
+    // Wait one beat so the dock has been resized before YouTube picks the stream
+    const timer = setTimeout(() => {
+      try {
+        const pos = Number(player.getCurrentTime?.()) || currentTimeRef.current || 0;
+        player.loadVideoById({ videoId: song.id, startSeconds: pos });
+      } catch {}
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [quality, videoVisible]);
 
   // Initialize persistent YouTube IFrame Player ONCE (never destroy/recreate on song or route changes)
   useEffect(() => {
@@ -889,10 +1180,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           videoId: initialYtVideoId,
           playerVars: {
             autoplay: 0,
-            controls: 1,
+            controls: 0,
             disablekb: 1,
             enablejsapi: 1,
             fs: 0,
+            iv_load_policy: 3,
             modestbranding: 1,
             playsinline: 1,
             rel: 0,
@@ -1011,90 +1303,62 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // 1. Register Media Session action handlers ONCE on mount (wired directly to player functions)
   useEffect(() => {
-    // Native action handlers
-    setNativeActionHandler('play', () => resumeRef.current());
-    setNativeActionHandler('pause', () => pauseRef.current());
-    setNativeActionHandler('previoustrack', () => previousTrackRef.current());
-    setNativeActionHandler('nexttrack', () => nextTrackRef.current());
-    setNativeActionHandler('seekto', (details) => {
-      if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
-        seekToRef.current(details.seekTime, Boolean((details as any)?.fastSeek));
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+
+    const actionMap: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
+      ['play', () => resumeRef.current()],
+      ['pause', () => pauseRef.current()],
+      ['previoustrack', () => previousTrackRef.current()],
+      ['nexttrack', () => nextTrackRef.current()],
+      [
+        'seekbackward',
+        (details) => {
+          const offset = details?.seekOffset ?? 10;
+          seekToRef.current(Math.max(0, currentTimeRef.current - offset));
+        }
+      ],
+      [
+        'seekforward',
+        (details) => {
+          const offset = details?.seekOffset ?? 10;
+          const dur = durationRef.current || 0;
+          const pos = dur > 0 ? Math.min(dur, currentTimeRef.current + offset) : currentTimeRef.current + offset;
+          seekToRef.current(pos);
+        }
+      ],
+      [
+        'seekto',
+        (details) => {
+          if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+            seekToRef.current(details.seekTime, Boolean(details.fastSeek));
+          }
+        }
+      ],
+      ['stop', () => stopRef.current()]
+    ];
+
+    actionMap.forEach(([action, handler]) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch (err) {
+        console.warn(`[Moodsonix] MediaSession action "${action}" not supported:`, err);
       }
     });
-    setNativeActionHandler('stop', () => stopRef.current());
-
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      const actionMap: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
-        ['play', () => resumeRef.current()],
-        ['pause', () => pauseRef.current()],
-        ['previoustrack', () => previousTrackRef.current()],
-        ['nexttrack', () => nextTrackRef.current()],
-        [
-          'seekbackward',
-          (details) => {
-            const offset = details?.seekOffset ?? 10;
-            seekToRef.current(Math.max(0, currentTimeRef.current - offset));
-          }
-        ],
-        [
-          'seekforward',
-          (details) => {
-            const offset = details?.seekOffset ?? 10;
-            const dur = durationRef.current || 0;
-            const pos = dur > 0 ? Math.min(dur, currentTimeRef.current + offset) : currentTimeRef.current + offset;
-            seekToRef.current(pos);
-          }
-        ],
-        [
-          'seekto',
-          (details) => {
-            if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
-              seekToRef.current(details.seekTime, Boolean(details.fastSeek));
-            }
-          }
-        ],
-        ['stop', () => stopRef.current()]
-      ];
-
-      actionMap.forEach(([action, handler]) => {
-        try {
-          navigator.mediaSession.setActionHandler(action, handler);
-        } catch (err) {
-          console.warn(`[Moodsonix] MediaSession action "${action}" not supported:`, err);
-        }
-      });
-    }
 
     return () => {
-      setNativeActionHandler('play', null);
-      setNativeActionHandler('pause', null);
-      setNativeActionHandler('previoustrack', null);
-      setNativeActionHandler('nexttrack', null);
-      setNativeActionHandler('seekto', null);
-      setNativeActionHandler('stop', null);
-
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        const webActions: MediaSessionAction[] = [
-          'play',
-          'pause',
-          'previoustrack',
-          'nexttrack',
-          'seekbackward',
-          'seekforward',
-          'seekto',
-          'stop'
-        ];
-        webActions.forEach((action) => {
-          try {
-            navigator.mediaSession.setActionHandler(action, null);
-          } catch {}
-        });
-      }
+      if (!('mediaSession' in navigator)) return;
+      actionMap.forEach(([action]) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, null);
+        } catch {}
+      });
     };
   }, []);
 
   // 2. Set navigator.mediaSession.metadata on every track change (96, 128, 192, 256, and 512 sizes)
   useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+
     if (currentSong) {
       const rawThumb = currentSong.thumbnail || '/pwa-512x512.png';
       const resolvedThumb = resolveArtworkUrl(rawThumb);
@@ -1106,49 +1370,38 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         type: mimeType
       }));
 
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        try {
-          navigator.mediaSession.metadata = new MediaMetadata({
-            title: currentSong.title || 'Unknown Title',
-            artist: currentSong.artist || 'Unknown Artist',
-            album: currentSong.album || 'Moodsonix',
-            artwork
-          });
-        } catch (err) {
-          console.warn('[Moodsonix] MediaSession metadata error:', err);
-        }
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: currentSong.title || 'Unknown Title',
+          artist: currentSong.artist || 'Unknown Artist',
+          album: currentSong.album || 'Moodsonix',
+          artwork
+        });
+      } catch (err) {
+        console.warn('[Moodsonix] MediaSession metadata error:', err);
       }
-
-      setNativeMetadata({
-        title: currentSong.title || 'Unknown Title',
-        artist: currentSong.artist || 'Unknown Artist',
-        album: currentSong.album || 'Moodsonix',
-        artwork
-      });
 
       syncPositionState(0, currentSong.duration || durationRef.current, playbackRateRef.current);
     } else {
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        try {
-          navigator.mediaSession.metadata = null;
-        } catch {}
-      }
-      setNativeMetadata({});
+      try {
+        navigator.mediaSession.metadata = null;
+      } catch {}
     }
   }, [currentSong, syncPositionState]);
 
   // 3. Keep navigator.mediaSession.playbackState ("playing" or "paused") synced with real player state
   useEffect(() => {
-    const targetState: 'playing' | 'paused' | 'none' =
-      !currentSong || isSessionStopped ? 'none' : playbackState === 'playing' ? 'playing' : 'paused';
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
 
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      try {
-        navigator.mediaSession.playbackState = targetState;
-      } catch {}
-    }
-
-    setNativePlaybackState(targetState);
+    try {
+      if (!currentSong || isSessionStopped) {
+        navigator.mediaSession.playbackState = 'none';
+      } else if (playbackState === 'playing') {
+        navigator.mediaSession.playbackState = 'playing';
+      } else {
+        navigator.mediaSession.playbackState = 'paused';
+      }
+    } catch {}
 
     syncPositionState();
   }, [playbackState, currentSong, isSessionStopped, syncPositionState]);
@@ -1166,11 +1419,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         repeatMode,
         isShuffled,
         quality,
+        effectiveQuality,
         isNowPlayingOpen,
         setIsNowPlayingOpen,
+        isNowPlayingDraggingOpen,
+        setIsNowPlayingDraggingOpen,
+        nowPlayingDragUpPxRef,
+        nowPlayingOpenFromDragRef,
+        nowPlayingSheetControlsRef,
         isVideoOpen,
         setIsVideoOpen: handleSetIsVideoOpen,
         toggleVideo,
+        videoSlotElement,
+        setVideoSlotElement,
+        isVideoMotionActive,
+        setIsVideoMotionActive,
+        isLoading,
+        connectionError,
+        retryCurrentSong,
+        clearConnectionError,
         cueSong,
         playSong,
         togglePlay,
