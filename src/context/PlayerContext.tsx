@@ -6,6 +6,10 @@ import { ambientAudio } from '../services/ambientAudio';
 import { searchMusic } from '../services/musicApi';
 import { QUALITY_STORAGE_KEY, loadSavedQuality, resolveQuality } from '../lib/streamQuality';
 import { readUserJson, writeUserJson } from '../lib/userStorage';
+import { Capacitor } from '@capacitor/core';
+import { API_BASE } from '../lib/apiBase';
+import { PUBLIC_APP_URL } from '../lib/appConfig';
+import { MoodsonixMedia, type NativePlaybackState } from '../lib/moodsonixMedia';
 
 declare global {
   interface Window {
@@ -73,6 +77,9 @@ const MEDIA_ARTWORK_SIZES = ['96x96', '128x128', '192x192', '256x256', '512x512'
 
 function resolveArtworkUrl(src: string): string {
   try {
+    if (Capacitor.isNativePlatform() && src.startsWith('/')) {
+      return new URL(src, PUBLIC_APP_URL).href;
+    }
     return new URL(src, window.location.origin).href;
   } catch {
     return src;
@@ -304,26 +311,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Safely update MediaSession position state
   const syncPositionState = useCallback((pos?: number, dur?: number, rate?: number) => {
-    if (
-      typeof navigator === 'undefined' ||
-      !('mediaSession' in navigator) ||
-      typeof navigator.mediaSession.setPositionState !== 'function'
-    ) {
-      return;
-    }
-
     const totalDuration = typeof dur === 'number' ? dur : durationRef.current;
     const rawPosition = typeof pos === 'number' ? pos : currentTimeRef.current;
     const currentRate = typeof rate === 'number' && rate > 0 ? rate : (playbackRateRef.current > 0 ? playbackRateRef.current : 1);
 
-    if (
+    const hasValidDuration =
       typeof totalDuration === 'number' &&
       Number.isFinite(totalDuration) &&
-      totalDuration > 0 &&
+      totalDuration > 0;
+    const hasValidPos =
       typeof rawPosition === 'number' &&
-      Number.isFinite(rawPosition)
+      Number.isFinite(rawPosition);
+
+    const clampedPosition = hasValidPos
+      ? (hasValidDuration ? Math.max(0, Math.min(rawPosition, totalDuration)) : Math.max(0, rawPosition))
+      : 0;
+
+    if (
+      hasValidDuration &&
+      hasValidPos &&
+      typeof navigator !== 'undefined' &&
+      'mediaSession' in navigator &&
+      typeof navigator.mediaSession.setPositionState === 'function'
     ) {
-      const clampedPosition = Math.max(0, Math.min(rawPosition, totalDuration));
       try {
         navigator.mediaSession.setPositionState({
           duration: totalDuration,
@@ -333,6 +343,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } catch {
         // Ignore transient invalid state errors
       }
+    }
+
+    if (Capacitor.isNativePlatform() && currentSongRef.current) {
+      const state: NativePlaybackState =
+        playbackStateRef.current === 'playing'
+          ? 'playing'
+          : playbackStateRef.current === 'buffering'
+            ? 'buffering'
+            : 'paused';
+      void MoodsonixMedia.setPlaybackState({
+        state,
+        positionMs: Math.round(clampedPosition * 1000)
+      });
     }
   }, []);
 
@@ -1173,6 +1196,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const initialSong = currentSongRef.current;
       const initialYtVideoId = initialSong && !isDirectAudioSong(initialSong) ? initialSong.id : '';
 
+      const ytOrigin = Capacitor.isNativePlatform()
+        ? (API_BASE || PUBLIC_APP_URL)
+        : window.location.origin;
+
       try {
         playerRef.current = new window.YT.Player('youtube-player-iframe', {
           height: '100%',
@@ -1188,7 +1215,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             modestbranding: 1,
             playsinline: 1,
             rel: 0,
-            origin: window.location.origin
+            origin: ytOrigin,
+            widget_referrer: ytOrigin
           },
           events: {
             onReady: (event: any) => {
@@ -1303,7 +1331,54 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // 1. Register Media Session action handlers ONCE on mount (wired directly to player functions)
   useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    let mounted = true;
+    let nativeListenerHandle: { remove: () => Promise<void> } | null = null;
+
+    MoodsonixMedia.addMediaActionListener((event) => {
+      if (!mounted) return;
+      switch (event.action) {
+        case 'play':
+          resumeRef.current();
+          break;
+        case 'pause':
+          pauseRef.current();
+          break;
+        case 'next':
+          nextTrackRef.current();
+          break;
+        case 'previous':
+          previousTrackRef.current();
+          break;
+        case 'seekTo':
+          if (typeof event.seekTime === 'number' && Number.isFinite(event.seekTime)) {
+            seekToRef.current(event.seekTime, false);
+          }
+          break;
+      }
+    }).then((handle) => {
+      if (!mounted && handle) {
+        void handle.remove();
+        return;
+      }
+      nativeListenerHandle = handle;
+    });
+
+    // Resume seamlessly if background service was playing after app swipe-away
+    if (Capacitor.isNativePlatform()) {
+      MoodsonixMedia.takeBackgroundHandoff().then((handoff) => {
+        if (!mounted || !handoff?.active || !handoff.songId) return;
+        const posSec = Math.max(0, (handoff.positionMs || 0) / 1000);
+        const existing = currentSongRef.current;
+        if (existing && existing.id === handoff.songId) {
+          if (handoff.isPlaying) {
+            resumeRef.current();
+          }
+          if (posSec > 0) {
+            setTimeout(() => seekToRef.current(posSec, false), 500);
+          }
+        }
+      });
+    }
 
     const actionMap: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
       ['play', () => resumeRef.current()],
@@ -1337,28 +1412,33 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ['stop', () => stopRef.current()]
     ];
 
-    actionMap.forEach(([action, handler]) => {
-      try {
-        navigator.mediaSession.setActionHandler(action, handler);
-      } catch (err) {
-        console.warn(`[Moodsonix] MediaSession action "${action}" not supported:`, err);
-      }
-    });
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      actionMap.forEach(([action, handler]) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, handler);
+        } catch (err) {
+          console.warn(`[Moodsonix] MediaSession action "${action}" not supported:`, err);
+        }
+      });
+    }
 
     return () => {
-      if (!('mediaSession' in navigator)) return;
-      actionMap.forEach(([action]) => {
-        try {
-          navigator.mediaSession.setActionHandler(action, null);
-        } catch {}
-      });
+      mounted = false;
+      if (nativeListenerHandle) {
+        void nativeListenerHandle.remove();
+      }
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        actionMap.forEach(([action]) => {
+          try {
+            navigator.mediaSession.setActionHandler(action, null);
+          } catch {}
+        });
+      }
     };
   }, []);
 
-  // 2. Set navigator.mediaSession.metadata on every track change (96, 128, 192, 256, and 512 sizes)
+  // 2. Set navigator.mediaSession.metadata + native MoodsonixMedia metadata on track/duration change
   useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-
     if (currentSong) {
       const rawThumb = currentSong.thumbnail || '/pwa-512x512.png';
       const resolvedThumb = resolveArtworkUrl(rawThumb);
@@ -1370,41 +1450,89 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         type: mimeType
       }));
 
-      try {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: currentSong.title || 'Unknown Title',
-          artist: currentSong.artist || 'Unknown Artist',
-          album: currentSong.album || 'Moodsonix',
-          artwork
-        });
-      } catch (err) {
-        console.warn('[Moodsonix] MediaSession metadata error:', err);
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: currentSong.title || 'Unknown Title',
+            artist: currentSong.artist || 'Unknown Artist',
+            album: currentSong.album || 'Moodsonix',
+            artwork
+          });
+        } catch (err) {
+          console.warn('[Moodsonix] MediaSession metadata error:', err);
+        }
       }
 
-      syncPositionState(0, currentSong.duration || durationRef.current, playbackRateRef.current);
+      const resolvedDurationSec = duration > 0 ? duration : (currentSong.duration || 0);
+      void MoodsonixMedia.setMetadata({
+        title: currentSong.title || 'Unknown Title',
+        artist: currentSong.artist || 'Unknown Artist',
+        artworkUrl: resolvedThumb,
+        durationMs: Math.max(0, Math.round(resolvedDurationSec * 1000)),
+        songId: currentSong.id,
+        audioUrl: currentSong.audioUrl
+      });
+
+      syncPositionState(currentTimeRef.current, resolvedDurationSec, playbackRateRef.current);
     } else {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.metadata = null;
+        } catch {}
+      }
+      void MoodsonixMedia.setMetadata({
+        title: '',
+        artist: '',
+        artworkUrl: '',
+        durationMs: 0
+      });
+    }
+  }, [currentSong, duration, syncPositionState]);
+
+  // 3. Keep navigator.mediaSession.playbackState & native MoodsonixMedia synced with real player state
+  useEffect(() => {
+    const targetWebState: 'playing' | 'paused' | 'none' =
+      !currentSong || isSessionStopped ? 'none' : playbackState === 'playing' ? 'playing' : 'paused';
+
+    const targetNativeState: NativePlaybackState =
+      !currentSong || isSessionStopped
+        ? 'none'
+        : playbackState === 'playing'
+          ? 'playing'
+          : playbackState === 'buffering'
+            ? 'buffering'
+            : 'paused';
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
-        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = targetWebState;
       } catch {}
     }
-  }, [currentSong, syncPositionState]);
 
-  // 3. Keep navigator.mediaSession.playbackState ("playing" or "paused") synced with real player state
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-
-    try {
-      if (!currentSong || isSessionStopped) {
-        navigator.mediaSession.playbackState = 'none';
-      } else if (playbackState === 'playing') {
-        navigator.mediaSession.playbackState = 'playing';
-      } else {
-        navigator.mediaSession.playbackState = 'paused';
-      }
-    } catch {}
+    void MoodsonixMedia.setPlaybackState({
+      state: targetNativeState,
+      positionMs: Math.max(0, Math.round((currentTimeRef.current || 0) * 1000))
+    });
 
     syncPositionState();
   }, [playbackState, currentSong, isSessionStopped, syncPositionState]);
+
+  // 4. Sync queue snapshot to native service for seamless background track advancement
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    void MoodsonixMedia.syncQueue({
+      tracks: queue.slice(0, 50).map((t) => ({
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        thumbnail: resolveArtworkUrl(t.thumbnail || '/pwa-512x512.png'),
+        duration: t.duration || 0,
+        audioUrl: t.audioUrl
+      })),
+      repeatMode,
+      isShuffled
+    });
+  }, [queue, repeatMode, isShuffled]);
 
   return (
     <PlayerContext.Provider

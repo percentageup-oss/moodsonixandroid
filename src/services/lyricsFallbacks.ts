@@ -1,5 +1,6 @@
 import { Song, LyricsData } from '../types/music';
 import { parseLRC } from './musicApi';
+import { apiUrl } from '../lib/apiBase';
 
 const SOURCE_TIMEOUT_MS = 5000;
 
@@ -224,7 +225,7 @@ async function tryNeteaseLyrics(
     });
 
     const result = await safeFetchJson<NeteaseProxyResponse>(
-      `/api/lyrics-netease?${params.toString()}`,
+      apiUrl(`/api/lyrics-netease?${params.toString()}`),
       attemptTimeout,
       signal
     );

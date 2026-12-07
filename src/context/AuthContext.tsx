@@ -12,6 +12,9 @@ import {
   writeUserString
 } from '../lib/userStorage';
 import { clearAllFeedCaches } from '../services/feedService';
+import { Capacitor } from '@capacitor/core';
+import { PUBLIC_APP_URL } from '../lib/appConfig';
+import { MoodsonixMedia } from '../lib/moodsonixMedia';
 
 interface AuthResult {
   error?: string;
@@ -174,11 +177,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       handleUserTransition(nextSession);
     });
 
+    const handleNativeAuthCallback = async (event: Event) => {
+      const callbackUrl = (event as CustomEvent<string>).detail;
+      if (!callbackUrl || !supabase) return;
+      try {
+        const parsed = new URL(callbackUrl);
+        const code = parsed.searchParams.get('code');
+        if (code) {
+          const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+          if (!error && data?.session && mounted) {
+            handleUserTransition(data.session);
+            showToast('Signed in with Google', 'success');
+          }
+          return;
+        }
+        const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+        const accessToken = hashParams.get('access_token');
+        const refreshToken = hashParams.get('refresh_token');
+        if (accessToken && refreshToken) {
+          const { data, error } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken
+          });
+          if (!error && data?.session && mounted) {
+            handleUserTransition(data.session);
+            showToast('Signed in with Google', 'success');
+          }
+        }
+      } catch (err) {
+        console.warn('[Moodsonix Auth] Native auth callback parse failed:', err);
+      }
+    };
+
+    window.addEventListener('moodsonix:authCallback', handleNativeAuthCallback);
+
     return () => {
       mounted = false;
       listener.subscription.unsubscribe();
+      window.removeEventListener('moodsonix:authCallback', handleNativeAuthCallback);
     };
-  }, [handleUserTransition]);
+  }, [handleUserTransition, showToast]);
 
   const signUpWithEmail = async (
     email: string,
@@ -194,7 +232,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       email: email.trim(),
       password,
       options: {
-        emailRedirectTo: window.location.origin,
+        emailRedirectTo: Capacitor.isNativePlatform() ? PUBLIC_APP_URL : window.location.origin,
         data: {
           username: cleanName,
           display_name: cleanName
@@ -247,6 +285,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const signInWithGoogle = async (): Promise<AuthResult> => {
     if (!supabase) {
       return { error: 'Supabase is not configured. Check environment variables.' };
+    }
+
+    if (Capacitor.isNativePlatform()) {
+      const { data, error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: 'com.moodsonix.app://auth-callback',
+          skipBrowserRedirect: true
+        }
+      });
+
+      if (error) {
+        return { error: error.message };
+      }
+      if (data?.url) {
+        await MoodsonixMedia.openExternalAuth(data.url);
+      }
+      return {};
     }
 
     const { error } = await supabase.auth.signInWithOAuth({

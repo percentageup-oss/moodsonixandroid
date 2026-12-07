@@ -18,6 +18,7 @@ import { OfflineBanner } from '../common/OfflineBanner';
 import { WelcomeSplash } from '../common/WelcomeSplash';
 import { Song } from '../../types/music';
 import { safeJsonResponse } from '../../services/musicApi';
+import { apiUrl } from '../../lib/apiBase';
 
 // Pages
 import { HomePage } from '../../pages/HomePage';
@@ -199,40 +200,69 @@ export const AppShell: React.FC = () => {
     setIsShareOpen(true);
   };
 
-  // Deep-link check for "?song=VIDEO_ID" on load: cue track so first play comes from a user tap
+  // Deep-link check for "?song=VIDEO_ID" on load or native intent: cue track so first play comes from a user tap
   useEffect(() => {
-    const urlParams = new URLSearchParams(window.location.search);
-    const sharedId = urlParams.get('song');
-    if (!sharedId) return;
+    const loadSharedSongById = (sharedId: string) => {
+      if (!sharedId) return;
 
-    const fallbackSong: Song = {
-      id: sharedId,
-      source: 'youtube',
-      title: 'Shared Track',
-      artist: 'YouTube Music',
-      channel: 'YouTube',
-      album: null,
-      thumbnail: `https://i.ytimg.com/vi/${sharedId}/hqdefault.jpg`,
-      duration: 180,
-      url: `https://www.youtube.com/watch?v=${sharedId}`,
-      isPlayable: true
+      const fallbackSong: Song = {
+        id: sharedId,
+        source: 'youtube',
+        title: 'Shared Track',
+        artist: 'YouTube Music',
+        channel: 'YouTube',
+        album: null,
+        thumbnail: `https://i.ytimg.com/vi/${sharedId}/hqdefault.jpg`,
+        duration: 180,
+        url: `https://www.youtube.com/watch?v=${sharedId}`,
+        isPlayable: true
+      };
+
+      cueSong(fallbackSong);
+
+      fetch(apiUrl(`/api/song/${encodeURIComponent(sharedId)}`))
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const { data, isJson } = await safeJsonResponse<Song>(res);
+          return isJson ? data : null;
+        })
+        .then((songData) => {
+          if (songData && songData.id) {
+            cueSong(songData);
+          }
+        })
+        .catch(() => {});
     };
 
-    cueSong(fallbackSong);
+    const urlParams = new URLSearchParams(window.location.search);
+    const sharedId = urlParams.get('song');
+    if (sharedId) {
+      loadSharedSongById(sharedId);
+    }
 
-    fetch(`/api/song/${encodeURIComponent(sharedId)}`)
-      .then(async (res) => {
-        if (!res.ok) return null;
-        const { data, isJson } = await safeJsonResponse<Song>(res);
-        return isJson ? data : null;
-      })
-      .then((songData) => {
-        if (songData && songData.id) {
-          cueSong(songData);
+    const handleNativeDeepLink = (event: Event) => {
+      const detailUrl = (event as CustomEvent<string>).detail;
+      if (!detailUrl) return;
+      try {
+        const parsed = new URL(detailUrl);
+        const songId = parsed.searchParams.get('song');
+        if (songId) {
+          loadSharedSongById(songId);
+          return;
         }
-      })
-      .catch(() => {});
-  }, [cueSong]);
+        if (parsed.pathname.startsWith('/playlist/')) {
+          const playlistId = decodeURIComponent(parsed.pathname.replace('/playlist/', '')).replace(/\/+$/, '').trim();
+          if (playlistId) openPlaylist(playlistId);
+        } else if (parsed.pathname.startsWith('/artist/')) {
+          const artistParam = decodeURIComponent(parsed.pathname.replace('/artist/', '')).trim();
+          if (artistParam) openArtist(artistParam);
+        }
+      } catch {}
+    };
+
+    window.addEventListener('moodsonix:deepLink', handleNativeDeepLink);
+    return () => window.removeEventListener('moodsonix:deepLink', handleNativeDeepLink);
+  }, [cueSong, openArtist, openPlaylist]);
 
   // Global Keyboard Shortcuts
   useEffect(() => {

@@ -1,4 +1,5 @@
 import { safeJsonResponse } from './musicApi';
+import { apiUrl } from '../lib/apiBase';
 
 const STORAGE_KEY = 'moodsonix_artist_image_cache_v1';
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -131,7 +132,7 @@ export async function fetchArtistImage(
   if (!pending) {
     pending = (async () => {
       try {
-        const res = await fetch(`/api/artist-image?name=${encodeURIComponent(trimmed)}`, {
+        const res = await fetch(apiUrl(`/api/artist-image?name=${encodeURIComponent(trimmed)}`), {
           headers: { Accept: 'application/json' }
         });
         const { data, isJson } = await safeJsonResponse<{

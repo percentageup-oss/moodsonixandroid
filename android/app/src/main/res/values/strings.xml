@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Moodsonix</string>
+    <string name="title_activity_main">Moodsonix</string>
+    <string name="package_name">com.moodsonix.app</string>
+    <string name="custom_url_scheme">com.moodsonix.app</string>
+</resources>

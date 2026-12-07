@@ -3,6 +3,7 @@ import { Song } from '../types/music';
 import { generateMonthlyListeners } from '../lib/artistUtils';
 import { fetchArtistImage, getCachedArtistImage } from './artistImage';
 import { safeJsonResponse } from './musicApi';
+import { apiUrl } from '../lib/apiBase';
 
 // In-memory cache for instant revisiting of artist profiles
 const artistProfileCache = new Map<string, ArtistProfileData>();
@@ -101,7 +102,7 @@ export async function searchArtists(
 async function fetchArtistVideos(artistName: string, signal?: AbortSignal): Promise<Song[]> {
   try {
     const query = `${artistName} official video`;
-    const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`, { signal });
+    const res = await fetch(apiUrl(`/api/search?q=${encodeURIComponent(query)}`), { signal });
     if (!res.ok) return [];
     const { data, isJson } = await safeJsonResponse<{ results?: Song[] }>(res);
     if (isJson && Array.isArray(data?.results)) {
@@ -190,7 +191,7 @@ export async function fetchArtistProfile(
   if (isNaN(Number(resolvedId))) {
     try {
       const [ytRes, ytAvatarUrl] = await Promise.all([
-        fetch(`/api/search?q=${encodeURIComponent(resolvedName)}`, { signal }),
+        fetch(apiUrl(`/api/search?q=${encodeURIComponent(resolvedName)}`), { signal }),
         fetchArtistImage(resolvedName, signal).catch(() => getCachedArtistImage(resolvedName))
       ]);
       const parsedYt = ytRes.ok
